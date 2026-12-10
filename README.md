@@ -22,3 +22,7 @@ The reranker runs as a separate local server (llama.cpp `/v1/rerank`). Candidate
 ## Measuring
 
 Savings are measured from real billed usage (`input`, `cache_creation`, `cache_read`, `output` tokens in agent transcripts), with the same tasks run with Ctxsift on and off, plus how often the agent had to go back to the raw output. No bytes/4 estimates.
+
+## License
+
+MIT
