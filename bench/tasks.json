@@ -1,0 +1,97 @@
+[
+ {
+  "id": "tokio-default",
+  "cwd": "/Users/batuhankiskac/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1",
+  "allowed_tools": [
+   "Read",
+   "Grep",
+   "Glob"
+  ],
+  "prompt": "In src/runtime/builder.rs, what is the default value of max_blocking_threads for the tokio runtime Builder? Give the number.",
+  "expect": [
+   "512"
+  ]
+ },
+ {
+  "id": "ureq-defaults",
+  "cwd": "/Users/batuhankiskac/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ureq-3.6.0",
+  "allowed_tools": [
+   "Read",
+   "Grep",
+   "Glob"
+  ],
+  "prompt": "Look at src/config.rs. What are the default values of max_redirects and max_idle_connections_per_host in ureq's Config?",
+  "expect": [
+   "10",
+   "3"
+  ]
+ },
+ {
+  "id": "html2text-minwrap",
+  "cwd": "/Users/batuhankiskac/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/html2text-0.17.4",
+  "allowed_tools": [
+   "Read",
+   "Grep",
+   "Glob"
+  ],
+  "prompt": "In src/lib.rs, what is the default value of min_wrap_width in the html2text Config, as a number? Explain where it is set.",
+  "expect": [
+   "MIN_WIDTH"
+  ]
+ },
+ {
+  "id": "man-curl",
+  "cwd": "/Users/batuhankiskac/Desktop/Ctxsift",
+  "allowed_tools": [
+   "Bash"
+  ],
+  "prompt": "Run `man curl | col -b` and tell me what the -J / --remote-header-name option does.",
+  "expect": [
+   "Content-Disposition"
+  ]
+ },
+ {
+  "id": "man-rsync",
+  "cwd": "/Users/batuhankiskac/Desktop/Ctxsift",
+  "allowed_tools": [
+   "Bash"
+  ],
+  "prompt": "Run `man rsync | col -b` and tell me which short option preserves hard links.",
+  "expect": [
+   "-H"
+  ]
+ },
+ {
+  "id": "cargo-metadata",
+  "cwd": "/Users/batuhankiskac/Desktop/Ctxsift",
+  "allowed_tools": [
+   "Bash"
+  ],
+  "prompt": "Run `/opt/homebrew/opt/rustup/bin/cargo metadata --format-version 1` in this project and tell me which version of the rustls crate is in the dependency graph.",
+  "expect": [
+   "0.23.48"
+  ]
+ },
+ {
+  "id": "web-cargo-profiles",
+  "cwd": "/Users/batuhankiskac/Desktop/Ctxsift",
+  "allowed_tools": [
+   "WebFetch"
+  ],
+  "prompt": "Fetch https://doc.rust-lang.org/cargo/reference/profiles.html and tell me the default codegen-units value for the release profile.",
+  "expect": [
+   "16"
+  ]
+ },
+ {
+  "id": "web-claude-hooks",
+  "cwd": "/Users/batuhankiskac/Desktop/Ctxsift",
+  "allowed_tools": [
+   "WebFetch"
+  ],
+  "prompt": "Fetch https://code.claude.com/docs/en/hooks.md and tell me how many characters a hook's additionalContext is capped at.",
+  "expect": [
+   "10,000"
+  ]
+ }
+]

@@ -75,6 +75,8 @@ The output has no trailing newline. Empty input gives an empty string.
 
 Cheap first: check the size of the field to reduce against `cfg.threshold_tokens` before reading the transcript; if no handled field is large enough, return `None` without reading it.
 
+`CTXSIFT_LOG`: when it names a file, every handled call appends one JSON line per field whose size was checked — `{"tool", "total_tokens"` (of the original field), `"kept_tokens"` (of the replacement, or the total when it was not reduced), `"reduced"}` — with `Bash` logging `stdout` and, when it was reduced, `stderr` as a second line; logging failures are ignored and never change the hook's result.
+
 Handled tools and their response shapes (captured from Claude Code 2.1.330):
 
 - `Bash`: `tool_response = {stdout, stderr, interrupted, isImage, noOutputExpected}`. Reduce `stdout` with `Source::Output`. Leave `stderr` unchanged unless it alone is above the threshold, then reduce it too. Skip when `isImage` is true. Query = `tool_input.description` + the latest user question (below).

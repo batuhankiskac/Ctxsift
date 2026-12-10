@@ -1,6 +1,6 @@
 //! Claude Code PostToolUse hook. See docs/SPEC.md, section "hook".
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -13,6 +13,8 @@ use crate::score::Scorer;
 
 /// Set to `1` to disable the hook completely.
 const DISABLE_VAR: &str = "CTXSIFT_DISABLE";
+/// Set to a file path to append one JSON line per reduction attempt.
+const LOG_VAR: &str = "CTXSIFT_LOG";
 const EVENT: &str = "PostToolUse";
 /// Bytes read from the end of the transcript: enough for the last few turns.
 const TRANSCRIPT_WINDOW: u64 = 256 * 1024;
@@ -69,6 +71,56 @@ fn disabled() -> bool {
     std::env::var(DISABLE_VAR).is_ok_and(|value| value.trim() == "1")
 }
 
+/// Appends one JSON line to `$CTXSIFT_LOG`. Every failure is silent: logging must never
+/// change the hook's result.
+fn log_attempt(tool: &str, total_tokens: usize, kept_tokens: usize, reduced: bool) {
+    let Ok(path) = std::env::var(LOG_VAR) else {
+        return;
+    };
+    let path = path.trim();
+    if path.is_empty() {
+        return;
+    }
+
+    let mut record = Map::new();
+    record.insert("tool".to_string(), Value::String(tool.to_string()));
+    record.insert("total_tokens".to_string(), Value::from(total_tokens));
+    record.insert("kept_tokens".to_string(), Value::from(kept_tokens));
+    record.insert("reduced".to_string(), Value::Bool(reduced));
+    let Ok(mut line) = serde_json::to_string(&Value::Object(record)) else {
+        return;
+    };
+    line.push('\n');
+
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        // The whole line goes out in one write call, so concurrent readers see whole lines.
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Reduces one field, logging the attempt, and returns the replacement when it was reduced.
+fn reduce_logged(
+    tool: &str,
+    text: &str,
+    query: &str,
+    source: &Source,
+    cfg: &Config,
+    scorer: &dyn Scorer,
+) -> anyhow::Result<Option<String>> {
+    let total_tokens = est_tokens(text);
+    match reduce(text, query, source, cfg, scorer) {
+        Ok(reduced) => {
+            log_attempt(tool, total_tokens, reduced.kept_tokens, reduced.reduced);
+            Ok(reduced.reduced.then_some(reduced.text))
+        }
+        // A failed reduction is logged as not reduced, then reported as before.
+        Err(err) => {
+            log_attempt(tool, total_tokens, total_tokens, false);
+            Err(err)
+        }
+    }
+}
+
 /// `Bash`: reduce `stdout`, and `stderr` only when it alone is above the threshold.
 fn reduce_bash(
     response: &Value,
@@ -89,9 +141,12 @@ fn reduce_bash(
     let stderr = fields.get("stderr").and_then(Value::as_str);
 
     // Cheap first: output that cannot be reduced must not cost a transcript read.
-    let reduce_stdout = est_tokens(stdout) >= cfg.threshold_tokens;
-    let reduce_stderr = stderr.is_some_and(|text| est_tokens(text) >= cfg.threshold_tokens);
+    let stdout_tokens = est_tokens(stdout);
+    let stderr_tokens = stderr.map(est_tokens);
+    let reduce_stdout = stdout_tokens >= cfg.threshold_tokens;
+    let reduce_stderr = stderr_tokens.is_some_and(|tokens| tokens >= cfg.threshold_tokens);
     if !reduce_stdout && !reduce_stderr {
+        log_attempt("Bash", stdout_tokens, stdout_tokens, false);
         return Ok(None);
     }
 
@@ -106,18 +161,19 @@ fn reduce_bash(
     let mut changed = false;
 
     if reduce_stdout {
-        let reduced = reduce(stdout, &query, &Source::Output, cfg, scorer)?;
-        if reduced.reduced {
-            updated.insert("stdout".to_string(), Value::String(reduced.text));
+        if let Some(text) = reduce_logged("Bash", stdout, &query, &Source::Output, cfg, scorer)? {
+            updated.insert("stdout".to_string(), Value::String(text));
             changed = true;
         }
+    } else {
+        log_attempt("Bash", stdout_tokens, stdout_tokens, false);
     }
 
+    // stderr earns its own line only when it was reduced on its own.
     if reduce_stderr {
         if let Some(stderr) = stderr {
-            let reduced = reduce(stderr, &query, &Source::Output, cfg, scorer)?;
-            if reduced.reduced {
-                updated.insert("stderr".to_string(), Value::String(reduced.text));
+            if let Some(text) = reduce_logged("Bash", stderr, &query, &Source::Output, cfg, scorer)? {
+                updated.insert("stderr".to_string(), Value::String(text));
                 changed = true;
             }
         }
@@ -150,7 +206,9 @@ fn reduce_read(
     };
 
     // Cheap first: a small read must not cost a transcript read.
-    if est_tokens(content) < cfg.threshold_tokens {
+    let total_tokens = est_tokens(content);
+    if total_tokens < cfg.threshold_tokens {
+        log_attempt("Read", total_tokens, total_tokens, false);
         return Ok(None);
     }
 
@@ -166,13 +224,12 @@ fn reduce_read(
         path: PathBuf::from(path),
         start_line,
     };
-    let reduced = reduce(content, &query, &source, cfg, scorer)?;
-    if !reduced.reduced {
+    let Some(text) = reduce_logged("Read", content, &query, &source, cfg, scorer)? else {
         return Ok(None);
-    }
+    };
 
     let mut updated_file = file.clone();
-    updated_file.insert("content".to_string(), Value::String(reduced.text));
+    updated_file.insert("content".to_string(), Value::String(text));
     let mut updated = fields.clone();
     updated.insert("file".to_string(), Value::Object(updated_file));
     Ok(Some(updated))
@@ -191,7 +248,9 @@ fn reduce_web_fetch(
     let Some(result) = fields.get("result").and_then(Value::as_str) else {
         return Ok(None);
     };
-    if est_tokens(result) < cfg.threshold_tokens {
+    let total_tokens = est_tokens(result);
+    if total_tokens < cfg.threshold_tokens {
+        log_attempt("WebFetch", total_tokens, total_tokens, false);
         return Ok(None);
     }
     let prompt = tool_input
@@ -199,13 +258,12 @@ fn reduce_web_fetch(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    let reduced = reduce(result, prompt, &Source::Output, cfg, scorer)?;
-    if !reduced.reduced {
+    let Some(text) = reduce_logged("WebFetch", result, prompt, &Source::Output, cfg, scorer)? else {
         return Ok(None);
-    }
+    };
 
     let mut updated = fields.clone();
-    updated.insert("result".to_string(), Value::String(reduced.text));
+    updated.insert("result".to_string(), Value::String(text));
     Ok(Some(updated))
 }
 
@@ -562,6 +620,76 @@ mod tests {
         // A small field also needs no transcript: this path does not even exist.
         let without_transcript = bash_payload("ok\n", "list files", Some(Path::new("/nonexistent.jsonl")));
         assert!(handle(&without_transcript, &cfg, &LexicalScorer).unwrap().is_none());
+    }
+
+    #[test]
+    fn ctxsift_log_records_every_checked_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        let log_path = dir.path().join("ctxsift.log");
+
+        let big_read = serde_json::json!({
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/src/big.log"},
+            "tool_response": {
+                "type": "text",
+                "file": {
+                    "filePath": "/src/big.log",
+                    "content": log_text(),
+                    "numLines": 200,
+                    "startLine": 1,
+                    "totalLines": 200,
+                },
+            },
+        })
+        .to_string();
+        let tiny_bash = bash_payload("ok\n", "list files", None);
+
+        // SAFETY: the environment is process-wide; this test sets and removes the one
+        // variable it needs, and a concurrent test's log lines only add records here.
+        unsafe { std::env::set_var(LOG_VAR, &log_path) };
+        let reduced = handle(&big_read, &cfg, &LexicalScorer).unwrap();
+        let untouched = handle(&tiny_bash, &cfg, &LexicalScorer).unwrap();
+        let unhandled = handle(r#"{"tool_name":"Grep","tool_response":{}}"#, &cfg, &LexicalScorer).unwrap();
+        unsafe { std::env::remove_var(LOG_VAR) };
+
+        assert!(reduced.is_some(), "the large read is reduced");
+        assert!(untouched.is_none());
+        assert!(unhandled.is_none());
+
+        let contents = std::fs::read_to_string(&log_path).expect("the log file was created");
+        let records: Vec<Value> = contents
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        assert!(!records.is_empty(), "nothing was logged: {contents:?}");
+
+        let total = est_tokens(&log_text()) as u64;
+        assert!(
+            records.iter().any(|record| record["tool"] == "Read"
+                && record["reduced"] == true
+                && record["total_tokens"].as_u64() == Some(total)
+                && record["kept_tokens"].as_u64().is_some_and(|kept| kept < total)),
+            "{contents}"
+        );
+        assert!(
+            records.iter().any(|record| record["tool"] == "Bash"
+                && record["reduced"] == false
+                && record["total_tokens"].as_u64() == Some(1)
+                && record["kept_tokens"].as_u64() == Some(1)),
+            "a field below the threshold is logged as unreduced: {contents}"
+        );
+        assert!(
+            !records.iter().any(|record| record["tool"] == "Grep"),
+            "unhandled tools log nothing: {contents}"
+        );
+
+        // A log path that cannot be opened must never change the hook's result.
+        unsafe { std::env::set_var(LOG_VAR, dir.path().join("missing").join("ctxsift.log")) };
+        let again = handle(&big_read, &cfg, &LexicalScorer).unwrap();
+        unsafe { std::env::remove_var(LOG_VAR) };
+        assert!(again.is_some());
     }
 
     #[test]

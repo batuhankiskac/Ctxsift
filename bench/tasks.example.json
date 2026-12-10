@@ -1,0 +1,16 @@
+[
+  {
+    "id": "build-errors",
+    "prompt": "Run the test suite and tell me which test fails and why. Quote the failing assertion.",
+    "cwd": "/absolute/path/to/your/repo",
+    "allowed_tools": ["Bash"],
+    "expect": ["FAILED", "assertion"]
+  },
+  {
+    "id": "find-handler",
+    "prompt": "Find where an incoming HTTP request is turned into a response and name the function, file and line.",
+    "cwd": "/absolute/path/to/your/repo",
+    "allowed_tools": ["Read", "Bash"],
+    "expect": ["src/main.rs"]
+  }
+]
