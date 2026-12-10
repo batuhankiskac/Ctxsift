@@ -59,7 +59,7 @@ The output has no trailing newline. Empty input gives an empty string.
 
 1. `total_tokens = est_tokens(raw)`. If `total_tokens < cfg.threshold_tokens` → `reduced = false`, `text = raw`, `kept_tokens = total_tokens`, `stored = None`.
 2. `Source::Output`: `cleaned = clean(raw, detect(raw), false)`; store with `store::save(cfg.store_dir, cleaned, raw)` then `store::prune(dir, 500)`; chunk from line 1. `Source::File { path, start_line }`: `cleaned = clean(raw, Kind::Text, true)`; nothing stored; chunk from `start_line`; the full-text location is `path`.
-3. Score with `scorer`; if it errors, fall back to `LexicalScorer`.
+3. Score. If `scorer.is_lexical()` or there are at most `cfg.rerank_max_docs` chunks, score all chunks with `scorer`. Otherwise score all chunks with `LexicalScorer`, send only the top `cfg.rerank_max_docs` (ties: lower index first) to `scorer`, and give every other chunk the score `lexical_score − 1e6`, so they rank below all candidates. If `scorer` errors, use the lexical scores for all chunks.
 4. `always` = first chunk, then `error_chunks`. `select` with `cfg.budget_tokens`.
 5. Header: `[ctxsift: showing ~{kept} of ~{total} tokens, chosen for: "{query}". Full text: {path}. Read it with offset/limit or grep for anything not shown.]` where the query is cut to 120 characters (append `…` if cut), and an empty query is written as `(no question)`.
 6. `text = render(...)` with `total_lines` = last chunk's `end_line`.

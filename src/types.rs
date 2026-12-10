@@ -25,6 +25,8 @@ pub struct Config {
     /// Base URL of a llama.cpp-compatible rerank server, e.g. http://127.0.0.1:8090
     pub rerank_url: Option<String>,
     pub rerank_model: Option<String>,
+    /// With a model scorer, at most this many chunks (lexical top-N) are sent to the model.
+    pub rerank_max_docs: usize,
     /// Where full texts are stored.
     pub store_dir: PathBuf,
 }
@@ -38,6 +40,7 @@ impl Default for Config {
             chunk_tokens: 200,
             rerank_url: None,
             rerank_model: None,
+            rerank_max_docs: 48,
             store_dir: home.join(".cache").join("ctxsift").join("raw"),
         }
     }
@@ -45,6 +48,7 @@ impl Default for Config {
 
 impl Config {
     /// Default config overridden by CTXSIFT_THRESHOLD, CTXSIFT_BUDGET, CTXSIFT_CHUNK,
+    /// CTXSIFT_RERANK_MAX_DOCS,
     /// CTXSIFT_RERANK_URL, CTXSIFT_RERANK_MODEL, CTXSIFT_STORE_DIR. Unparsable numbers are ignored.
     pub fn from_env() -> Self {
         let mut c = Config::default();
@@ -52,6 +56,7 @@ impl Config {
         if let Some(v) = num("CTXSIFT_THRESHOLD") { c.threshold_tokens = v; }
         if let Some(v) = num("CTXSIFT_BUDGET") { c.budget_tokens = v; }
         if let Some(v) = num("CTXSIFT_CHUNK") { c.chunk_tokens = v.max(1); }
+        if let Some(v) = num("CTXSIFT_RERANK_MAX_DOCS") { c.rerank_max_docs = v.max(1); }
         if let Ok(v) = std::env::var("CTXSIFT_RERANK_URL") { if !v.trim().is_empty() { c.rerank_url = Some(v.trim().to_string()); } }
         if let Ok(v) = std::env::var("CTXSIFT_RERANK_MODEL") { if !v.trim().is_empty() { c.rerank_model = Some(v.trim().to_string()); } }
         if let Ok(v) = std::env::var("CTXSIFT_STORE_DIR") { if !v.trim().is_empty() { c.store_dir = PathBuf::from(v); } }
