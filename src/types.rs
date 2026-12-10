@@ -27,6 +27,8 @@ pub struct Config {
     pub rerank_model: Option<String>,
     /// With a model scorer, at most this many chunks (lexical top-N) are sent to the model.
     pub rerank_max_docs: usize,
+    /// Inputs larger than this many bytes pass through untouched.
+    pub max_input_bytes: usize,
     /// Where full texts are stored.
     pub store_dir: PathBuf,
 }
@@ -41,6 +43,7 @@ impl Default for Config {
             rerank_url: None,
             rerank_model: None,
             rerank_max_docs: 48,
+            max_input_bytes: 8 * 1024 * 1024,
             store_dir: home.join(".cache").join("ctxsift").join("raw"),
         }
     }
@@ -56,6 +59,7 @@ impl Config {
         if let Some(v) = num("CTXSIFT_THRESHOLD") { c.threshold_tokens = v; }
         if let Some(v) = num("CTXSIFT_BUDGET") { c.budget_tokens = v; }
         if let Some(v) = num("CTXSIFT_CHUNK") { c.chunk_tokens = v.max(1); }
+        if let Some(v) = num("CTXSIFT_MAX_INPUT_BYTES") { c.max_input_bytes = v; }
         if let Some(v) = num("CTXSIFT_RERANK_MAX_DOCS") { c.rerank_max_docs = v.max(1); }
         if let Ok(v) = std::env::var("CTXSIFT_RERANK_URL") { if !v.trim().is_empty() { c.rerank_url = Some(v.trim().to_string()); } }
         if let Ok(v) = std::env::var("CTXSIFT_RERANK_MODEL") { if !v.trim().is_empty() { c.rerank_model = Some(v.trim().to_string()); } }

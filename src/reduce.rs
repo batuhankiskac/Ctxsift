@@ -41,8 +41,8 @@ pub enum Source {
 pub fn reduce(raw: &str, query: &str, source: &Source, cfg: &Config, scorer: &dyn Scorer) -> anyhow::Result<Reduced> {
     let total_tokens = est_tokens(raw);
 
-    // 1. Small outputs pass through untouched.
-    if total_tokens < cfg.threshold_tokens {
+    // 1. Small outputs, and inputs too large to be worth reading, pass through untouched.
+    if total_tokens < cfg.threshold_tokens || raw.len() > cfg.max_input_bytes {
         return Ok(Reduced {
             text: raw.to_string(),
             reduced: false,
@@ -59,7 +59,7 @@ pub fn reduce(raw: &str, query: &str, source: &Source, cfg: &Config, scorer: &dy
             let path = store::save(&cfg.store_dir, &cleaned, raw)
                 .with_context(|| format!("cannot store the full text in {}", cfg.store_dir.display()))?;
             // Pruning is housekeeping: failing to tidy the cache must not cost the reduction.
-            let _ = store::prune(&cfg.store_dir, PRUNE_MAX_FILES);
+            let _ = store::prune(&cfg.store_dir, PRUNE_MAX_FILES, Some(path.as_path()));
             (cleaned, 1usize, path.clone(), Some(path))
         }
         Source::File { path, start_line } => (clean(raw, Kind::Text, true), *start_line, path.clone(), None),
@@ -71,9 +71,10 @@ pub fn reduce(raw: &str, query: &str, source: &Source, cfg: &Config, scorer: &dy
     // 3. Score.
     let scores = score_chunks(&docs, query, cfg, scorer);
 
-    // 4. Always keep the head of the output and everything that looks like an error.
-    let mut always: Vec<usize> = Vec::with_capacity(1);
-    if !chunks.is_empty() {
+    // 4. Always keep the head of a command output, and everything that looks like an error.
+    // A file's first chunk is usually a license or imports, so it is not forced.
+    let mut always: Vec<usize> = Vec::new();
+    if matches!(source, Source::Output) && !chunks.is_empty() {
         always.push(0);
     }
     always.extend(error_chunks(&chunks));
@@ -81,13 +82,14 @@ pub fn reduce(raw: &str, query: &str, source: &Source, cfg: &Config, scorer: &dy
 
     // 5. and 6. Header plus the selected lines with their line numbers.
     let total_lines = chunks.last().map_or(0, |c| c.end_line);
-    let shown: usize = selected.iter().map(|&index| est_tokens(&chunks[index].text)).sum();
-    let header = header_line(shown, total_tokens, query, &location);
+    let body = render(&chunks, &selected, total_lines, "");
+    let kept = est_tokens(body.strip_prefix('\n').unwrap_or(&body));
+    let header = header_line(kept, est_tokens(&cleaned), query, &location);
     let text = render(&chunks, &selected, total_lines, &header);
 
     // 7. Never hand back something that costs almost as much as the original.
     let kept_tokens = est_tokens(&text);
-    if kept_tokens as f64 >= MIN_KEPT_RATIO * total_tokens as f64 {
+    if chunks.is_empty() || selected.is_empty() || kept_tokens as f64 >= MIN_KEPT_RATIO * total_tokens as f64 {
         return Ok(Reduced {
             text: raw.to_string(),
             reduced: false,
@@ -108,10 +110,15 @@ pub fn reduce(raw: &str, query: &str, source: &Source, cfg: &Config, scorer: &dy
 
 /// Scores every chunk, sending only the lexical top-N to a model scorer.
 fn score_chunks(docs: &[&str], query: &str, cfg: &Config, scorer: &dyn Scorer) -> Vec<f32> {
+    // A lexical scorer is its own fallback, so it is asked exactly once.
+    if scorer.is_lexical() {
+        return scorer.score(query, docs).unwrap_or_else(|_| vec![0.0; docs.len()]);
+    }
+
     // Lexical scores are both the fallback and the prefilter ranking.
     let lexical = LexicalScorer.score(query, docs).unwrap_or_else(|_| vec![0.0; docs.len()]);
 
-    if scorer.is_lexical() || docs.len() <= cfg.rerank_max_docs {
+    if docs.len() <= cfg.rerank_max_docs {
         return scorer.score(query, docs).unwrap_or(lexical);
     }
 
@@ -175,16 +182,29 @@ mod tests {
             rerank_url: None,
             rerank_model: None,
             rerank_max_docs: 48,
+            max_input_bytes: 8 * 1024 * 1024,
             store_dir: store_dir.to_path_buf(),
         }
     }
 
-    /// Roughly 2.6k tokens of ordinary log lines.
+    /// Roughly 2.9k tokens of ordinary log lines.
     fn log_text() -> String {
         let lines: Vec<String> = (1..=300)
             .map(|n| format!("line {n}: request {n} handled in {} ms", n * 3))
             .collect();
         lines.join("\n")
+    }
+
+    /// Scores documents containing `keyword` high and everything else low.
+    struct KeywordScorer(&'static str);
+
+    impl Scorer for KeywordScorer {
+        fn score(&self, _query: &str, docs: &[&str]) -> anyhow::Result<Vec<f32>> {
+            Ok(docs
+                .iter()
+                .map(|doc| if doc.contains(self.0) { 10.0 } else { 0.0 })
+                .collect())
+        }
     }
 
     fn assert_rendered_shape(text: &str) {
@@ -212,6 +232,23 @@ mod tests {
     }
 
     #[test]
+    fn oversized_inputs_pass_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.max_input_bytes = 64;
+        let raw = log_text();
+        assert!(raw.len() > cfg.max_input_bytes);
+
+        let out = reduce(&raw, "handled", &Source::Output, &cfg, &LexicalScorer).unwrap();
+
+        assert!(!out.reduced);
+        assert_eq!(out.text, raw);
+        assert_eq!(out.kept_tokens, out.total_tokens);
+        assert!(out.stored.is_none(), "nothing is stored for a rejected input");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    #[test]
     fn output_is_cleaned_and_stored() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path());
@@ -228,10 +265,31 @@ mod tests {
         assert!(out.text.starts_with("[ctxsift: showing ~"));
         assert!(out.kept_tokens < out.total_tokens);
         assert_rendered_shape(&out.text);
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "no temporary files survive the store");
+        }
     }
 
     #[test]
-    fn file_sources_are_not_stored_and_start_at_the_first_line_read() {
+    fn the_header_counts_the_rendered_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        let raw = log_text();
+        let out = reduce(&raw, "handled", &Source::Output, &cfg, &LexicalScorer).unwrap();
+
+        assert!(out.reduced);
+        let header = out.text.lines().next().unwrap();
+        let body = out.text.split_once('\n').map_or("", |(_, body)| body);
+        let expected_kept = format!("showing ~{} of", est_tokens(body));
+        let expected_total = format!("of ~{} tokens", est_tokens(&clean(&raw, Kind::Text, false)));
+
+        assert!(header.contains(&expected_kept), "header {header:?} should contain {expected_kept:?}");
+        assert!(header.contains(&expected_total), "header {header:?} should contain {expected_total:?}");
+    }
+
+    #[test]
+    fn file_sources_are_not_stored() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path());
         let source = Source::File {
@@ -244,11 +302,6 @@ mod tests {
         assert!(out.stored.is_none());
         assert!(out.text.contains("/tmp/example.log"));
         assert_rendered_shape(&out.text);
-
-        let header = out.text.lines().next().unwrap();
-        let first = out.text.lines().nth(1).unwrap();
-        assert_ne!(first, header);
-        assert!(first.starts_with("1\t"), "{first}");
         assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "file reads must not be stored");
     }
 
@@ -260,10 +313,35 @@ mod tests {
             path: PathBuf::from("chunk.log"),
             start_line: 500,
         };
-        let out = reduce(&log_text(), "request", &source, &cfg, &LexicalScorer).unwrap();
+        // An empty query leaves every score at zero, so the chunks are taken in index order.
+        let out = reduce(&log_text(), "", &source, &cfg, &LexicalScorer).unwrap();
 
         assert!(out.reduced);
         assert!(out.text.lines().nth(1).unwrap().starts_with("500\t"));
+    }
+
+    #[test]
+    fn file_sources_do_not_force_the_first_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.budget_tokens = 40; // room for a single chunk
+        let mut lines: Vec<String> = (1..=40).map(|n| format!("line {n}: filler {}", "x".repeat(40))).collect();
+        lines[4] = format!("line 5: the needle sits here {}", "y".repeat(40));
+        let raw = lines.join("\n");
+        let source = Source::File {
+            path: PathBuf::from("app.log"),
+            start_line: 1,
+        };
+
+        let out = reduce(&raw, "", &source, &cfg, &KeywordScorer("needle")).unwrap();
+        assert!(out.reduced);
+        let first = out.text.lines().nth(1).unwrap();
+        assert!(first.starts_with('…'), "a file read does not pin the head: {first}");
+        assert!(out.text.contains("needle"));
+
+        // The same output from a command keeps its first chunk.
+        let output = reduce(&raw, "", &Source::Output, &cfg, &KeywordScorer("needle")).unwrap();
+        assert!(output.text.lines().nth(1).unwrap().starts_with("1\t"));
     }
 
     #[test]
@@ -280,6 +358,20 @@ mod tests {
         assert_eq!(out.text, raw);
         assert_eq!(out.kept_tokens, out.total_tokens);
         assert!(out.stored.is_some());
+    }
+
+    #[test]
+    fn nothing_selected_is_returned_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.budget_tokens = 0;
+        let raw = log_text();
+        let out = reduce(&raw, "handled", &Source::Output, &cfg, &LexicalScorer).unwrap();
+
+        assert!(!out.reduced, "an empty selection is not a reduction");
+        assert_eq!(out.text, raw);
+        assert_eq!(out.kept_tokens, out.total_tokens);
+        assert!(out.stored.is_some(), "the full text is still stored");
     }
 
     #[test]
@@ -317,6 +409,36 @@ mod tests {
         let lexical = LexicalScorer.score("beta", &docs).unwrap();
 
         assert_eq!(scores, lexical);
+    }
+
+    #[test]
+    fn a_lexical_scorer_is_asked_only_once() {
+        use std::cell::Cell;
+
+        struct Counting {
+            calls: Cell<usize>,
+        }
+
+        impl Scorer for Counting {
+            fn is_lexical(&self) -> bool {
+                true
+            }
+
+            fn score(&self, _query: &str, docs: &[&str]) -> anyhow::Result<Vec<f32>> {
+                self.calls.set(self.calls.get() + 1);
+                Ok(vec![0.0; docs.len()])
+            }
+        }
+
+        let docs: Vec<&str> = (0..100).map(|_| "some document text").collect();
+        let mut cfg = config(Path::new("."));
+        cfg.rerank_max_docs = 1;
+        let scorer = Counting { calls: Cell::new(0) };
+
+        let scores = score_chunks(&docs, "query", &cfg, &scorer);
+
+        assert_eq!(scorer.calls.get(), 1, "the lexical scorer is not consulted twice");
+        assert_eq!(scores.len(), docs.len());
     }
 
     #[test]

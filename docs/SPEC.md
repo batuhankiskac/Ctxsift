@@ -4,7 +4,7 @@ Ctxsift reduces large tool outputs before a coding agent's model reads them. It 
 
 Pipeline: `clean` → `chunk` → `score` → `select` → `render`, driven by `reduce`, called from the `hook` (Claude Code PostToolUse) or the CLI.
 
-Shared types live in `src/types.rs`: `Chunk { start_line, end_line, text }` (1-based, inclusive; `text` = lines joined with `\n`, no trailing newline), `est_tokens(s) = ceil(chars/4)`, `Config` (see the file for fields, defaults and env vars).
+Shared types live in `src/types.rs` (`Config.max_input_bytes`, default 8 MiB, env `CTXSIFT_MAX_INPUT_BYTES`): `Chunk { start_line, end_line, text }` (1-based, inclusive; `text` = lines joined with `\n`, no trailing newline), `est_tokens(s) = ceil(chars/4)`, `Config` (see the file for fields, defaults and env vars).
 
 ## clean (`src/clean.rs`)
 
@@ -49,21 +49,21 @@ The output has no trailing newline. Empty input gives an empty string.
 
 ## store (`src/store.rs`)
 
-`save(dir, cleaned, raw) -> PathBuf`: create `dir` if needed. Name = first 16 hex chars of SHA-256 of `raw`. Write `cleaned` to `{name}.txt`; if `raw != cleaned`, also write `raw` to `{name}.raw.txt`. Return the `.txt` path. Calling it again with the same input returns the same path and leaves the same content.
+`save(dir, cleaned, raw) -> PathBuf`: create `dir` if needed. Name = first 16 hex chars of SHA-256 of `raw`. Write `cleaned` to `{name}.txt`; if `raw != cleaned`, also write `raw` to `{name}.raw.txt`. Every write goes to a temporary file in `dir` (unique name, e.g. with the process id and a counter) followed by `fs::rename` onto the target, so a reader never sees a partial file and an existing symlink at the target is replaced, not followed. Return the `.txt` path. Calling it again with the same input returns the same path and leaves the same content.
 
-`prune(dir, max_files)`: if `dir` holds more than `max_files` `.txt` files whose name does not end in `.raw.txt`, delete the oldest (by modification time) together with their `.raw.txt` siblings until `max_files` remain. Missing `dir` → `Ok(())`.
+`prune(dir, max_files, keep)`: if `dir` holds more than `max_files` `.txt` files whose name does not end in `.raw.txt`, delete the oldest (by modification time, ties broken by file name) together with their `.raw.txt` siblings until `max_files` remain. The file at path `keep` (if `Some`) is never deleted, even if it is among the oldest. Missing `dir` → `Ok(())`.
 
 ## reduce (`src/reduce.rs`)
 
 `reduce(raw, query, source, cfg, scorer) -> Reduced`:
 
-1. `total_tokens = est_tokens(raw)`. If `total_tokens < cfg.threshold_tokens` → `reduced = false`, `text = raw`, `kept_tokens = total_tokens`, `stored = None`.
-2. `Source::Output`: `cleaned = clean(raw, detect(raw), false)`; store with `store::save(cfg.store_dir, cleaned, raw)` then `store::prune(dir, 500)`; chunk from line 1. `Source::File { path, start_line }`: `cleaned = clean(raw, Kind::Text, true)`; nothing stored; chunk from `start_line`; the full-text location is `path`.
+1. `total_tokens = est_tokens(raw)`. If `total_tokens < cfg.threshold_tokens`, or `raw.len()` (bytes) exceeds `cfg.max_input_bytes` → `reduced = false`, `text = raw`, `kept_tokens = total_tokens`, `stored = None`.
+2. `Source::Output`: `cleaned = clean(raw, detect(raw), false)`; store with `store::save(cfg.store_dir, cleaned, raw)` then `store::prune(dir, 500, Some(saved_path))`; chunk from line 1. `Source::File { path, start_line }`: `cleaned = clean(raw, Kind::Text, true)`; nothing stored; chunk from `start_line`; the full-text location is `path`.
 3. Score. If `scorer.is_lexical()` or there are at most `cfg.rerank_max_docs` chunks, score all chunks with `scorer`. Otherwise score all chunks with `LexicalScorer`, send only the top `cfg.rerank_max_docs` (ties: lower index first) to `scorer`, and give every other chunk the score `lexical_score − 1e6`, so they rank below all candidates. If `scorer` errors, use the lexical scores for all chunks.
-4. `always` = first chunk, then `error_chunks`. `select` with `cfg.budget_tokens`.
-5. Header: `[ctxsift: showing ~{kept} of ~{total} tokens, chosen for: "{query}". Full text: {path}. Read it with offset/limit or grep for anything not shown.]` where the query is cut to 120 characters (append `…` if cut), and an empty query is written as `(no question)`.
+4. `always` = for `Source::Output`: the first chunk, then `error_chunks`; for `Source::File`: only `error_chunks` (a file's first chunk is usually a license or imports). `select` with `cfg.budget_tokens`.
+5. Header: `[ctxsift: showing ~{kept} of ~{total} tokens,` where `kept` is `est_tokens` of the rendered body (everything after the header line) and `total` is `est_tokens(cleaned)`; the rest of the header is ` chosen for: "{query}". Full text: {path}. Read it with offset/limit or grep for anything not shown.]` where the query is cut to 120 characters (append `…` if cut), and an empty query is written as `(no question)`.
 6. `text = render(...)` with `total_lines` = last chunk's `end_line`.
-7. Never worse: if `est_tokens(text) >= 0.8 × total_tokens`, return the raw input unreduced (`reduced = false`, `stored` still set if it was stored).
+7. Never worse: if there are no chunks, nothing was selected, or `est_tokens(text) >= 0.8 × total_tokens`, return the raw input unreduced (`reduced = false`, `stored` still set if it was stored).
 
 ## hook (`src/hook.rs`)
 
@@ -73,13 +73,15 @@ The output has no trailing newline. Empty input gives an empty string.
 {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": <tool_response with only the reduced field replaced>}}
 ```
 
+Cheap first: check the size of the field to reduce against `cfg.threshold_tokens` before reading the transcript; if no handled field is large enough, return `None` without reading it.
+
 Handled tools and their response shapes (captured from Claude Code 2.1.330):
 
 - `Bash`: `tool_response = {stdout, stderr, interrupted, isImage, noOutputExpected}`. Reduce `stdout` with `Source::Output`. Leave `stderr` unchanged unless it alone is above the threshold, then reduce it too. Skip when `isImage` is true. Query = `tool_input.description` + the latest user question (below).
-- `Read`: `tool_response = {type: "text", file: {filePath, content, numLines, startLine, totalLines}}`. Reduce `file.content` with `Source::File { path: filePath, start_line: startLine }`. Keep the other fields. Query = latest user question. Skip if `type` is not `"text"`.
+- `Read`: `tool_response = {type: "text", file: {filePath, content, numLines, startLine, totalLines}}`. Reduce `file.content` with `Source::File { path: filePath, start_line: startLine }`, where `startLine` is clamped to at least 1 and at most 1,000,000,000 (missing → 1). Keep the other fields. Query = latest user question. Skip if `type` is not `"text"`.
 - `WebFetch`: `tool_response = {bytes, code, codeText, result, durationMs, url}`. Reduce `result` with `Source::Output`. Query = `tool_input.prompt`.
 
-Latest user question: read the JSONL file at `transcript_path` (missing or unreadable → empty string). Take the last line whose JSON has `type == "user"` and whose `message.content` is a string, or an array containing a `{"type":"text","text":...}` block (lines whose content is only `tool_result` blocks are skipped). Use that text, cut to its last 500 characters. Query parts are joined with `" — "`, empty parts dropped.
+Latest user question: read only the last 256 KiB of the JSONL file at `transcript_path` (seek from the end; drop the first, possibly partial, line when the file is larger than that; missing or unreadable → empty string). Skip lines longer than 1 MiB without parsing them. Take the last line whose JSON has `type == "user"` and whose `message.content` is a string, or an array containing a `{"type":"text","text":...}` block (lines whose content is only `tool_result` blocks are skipped). Use that text, cut to its last 500 characters. Query parts are joined with `" — "`, empty parts dropped.
 
 ## main (`src/main.rs`)
 

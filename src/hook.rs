@@ -1,5 +1,7 @@
 //! Claude Code PostToolUse hook. See docs/SPEC.md, section "hook".
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde_json::{Map, Value};
@@ -12,10 +14,16 @@ use crate::score::Scorer;
 /// Set to `1` to disable the hook completely.
 const DISABLE_VAR: &str = "CTXSIFT_DISABLE";
 const EVENT: &str = "PostToolUse";
+/// Bytes read from the end of the transcript: enough for the last few turns.
+const TRANSCRIPT_WINDOW: u64 = 256 * 1024;
+/// Transcript lines longer than this are skipped without parsing.
+const TRANSCRIPT_MAX_LINE: usize = 1024 * 1024;
 /// Characters of the latest user question used as a query.
 const QUESTION_CHARS: usize = 500;
 /// Separator between the query parts.
 const QUERY_JOINER: &str = " — ";
+/// Highest line number accepted from a `Read` response.
+const MAX_START_LINE: u64 = 1_000_000_000;
 
 /// Returns the JSON to print on stdout, or None to leave the tool output unchanged.
 pub fn handle(input: &str, cfg: &Config, scorer: &dyn Scorer) -> anyhow::Result<Option<String>> {
@@ -78,6 +86,14 @@ fn reduce_bash(
     let Some(stdout) = fields.get("stdout").and_then(Value::as_str) else {
         return Ok(None);
     };
+    let stderr = fields.get("stderr").and_then(Value::as_str);
+
+    // Cheap first: output that cannot be reduced must not cost a transcript read.
+    let reduce_stdout = est_tokens(stdout) >= cfg.threshold_tokens;
+    let reduce_stderr = stderr.is_some_and(|text| est_tokens(text) >= cfg.threshold_tokens);
+    if !reduce_stdout && !reduce_stderr {
+        return Ok(None);
+    }
 
     let description = tool_input
         .and_then(|input| input.get("description"))
@@ -89,14 +105,16 @@ fn reduce_bash(
     let mut updated = fields.clone();
     let mut changed = false;
 
-    let reduced = reduce(stdout, &query, &Source::Output, cfg, scorer)?;
-    if reduced.reduced {
-        updated.insert("stdout".to_string(), Value::String(reduced.text));
-        changed = true;
+    if reduce_stdout {
+        let reduced = reduce(stdout, &query, &Source::Output, cfg, scorer)?;
+        if reduced.reduced {
+            updated.insert("stdout".to_string(), Value::String(reduced.text));
+            changed = true;
+        }
     }
 
-    if let Some(stderr) = fields.get("stderr").and_then(Value::as_str) {
-        if est_tokens(stderr) >= cfg.threshold_tokens {
+    if reduce_stderr {
+        if let Some(stderr) = stderr {
             let reduced = reduce(stderr, &query, &Source::Output, cfg, scorer)?;
             if reduced.reduced {
                 updated.insert("stderr".to_string(), Value::String(reduced.text));
@@ -130,14 +148,23 @@ fn reduce_read(
     let Some(content) = file.get("content").and_then(Value::as_str) else {
         return Ok(None);
     };
-    let Some(start_line) = file.get("startLine").and_then(Value::as_u64) else {
+
+    // Cheap first: a small read must not cost a transcript read.
+    if est_tokens(content) < cfg.threshold_tokens {
         return Ok(None);
-    };
+    }
+
+    // A missing start line means the file was read from the top; 0 and absurd values are clamped.
+    let start_line = file
+        .get("startLine")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, MAX_START_LINE) as usize;
 
     let query = latest_user_question(transcript);
     let source = Source::File {
         path: PathBuf::from(path),
-        start_line: start_line as usize,
+        start_line,
     };
     let reduced = reduce(content, &query, &source, cfg, scorer)?;
     if !reduced.reduced {
@@ -164,6 +191,9 @@ fn reduce_web_fetch(
     let Some(result) = fields.get("result").and_then(Value::as_str) else {
         return Ok(None);
     };
+    if est_tokens(result) < cfg.threshold_tokens {
+        return Ok(None);
+    }
     let prompt = tool_input
         .and_then(|input| input.get("prompt"))
         .and_then(Value::as_str)
@@ -179,17 +209,17 @@ fn reduce_web_fetch(
     Ok(Some(updated))
 }
 
-/// The text of the last user message in the transcript, or an empty string.
+/// The text of the last user message in the transcript tail, or an empty string.
 fn latest_user_question(transcript: Option<&str>) -> String {
     let Some(path) = transcript else {
         return String::new();
     };
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Ok(tail) = transcript_tail(Path::new(path)) else {
         return String::new();
     };
 
-    for line in contents.lines().rev() {
-        if line.trim().is_empty() {
+    for line in tail.lines().rev() {
+        if line.trim().is_empty() || line.len() > TRANSCRIPT_MAX_LINE {
             continue;
         }
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -206,6 +236,30 @@ fn latest_user_question(transcript: Option<&str>) -> String {
         }
     }
     String::new()
+}
+
+/// The last `TRANSCRIPT_WINDOW` bytes of a JSONL file, starting on a line boundary.
+fn transcript_tail(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(TRANSCRIPT_WINDOW);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+
+    // Seeked into the middle of a line: everything up to the first newline is a fragment.
+    let body: &[u8] = if start > 0 {
+        match bytes.iter().position(|&byte| byte == b'\n') {
+            Some(newline) => &bytes[newline + 1..],
+            None => &[],
+        }
+    } else {
+        &bytes
+    };
+    Ok(String::from_utf8_lossy(body).into_owned())
 }
 
 /// A user message content is either a string or an array of blocks; only text blocks count.
@@ -251,7 +305,6 @@ fn join_query(parts: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::score::LexicalScorer;
-    use std::path::Path;
 
     fn config(store_dir: &Path) -> Config {
         // `handle` honours this variable, and it would quietly turn every expectation below into `None`.
@@ -263,6 +316,7 @@ mod tests {
             rerank_url: None,
             rerank_model: None,
             rerank_max_docs: 48,
+            max_input_bytes: 8 * 1024 * 1024,
             store_dir: store_dir.to_path_buf(),
         }
     }
@@ -276,6 +330,30 @@ mod tests {
 
     fn hook_output(json: &str) -> Value {
         serde_json::from_str(json).unwrap_or_else(|err| panic!("not JSON ({err}): {json}"))
+    }
+
+    fn bash_payload(stdout: &str, description: &str, transcript: Option<&Path>) -> String {
+        serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "make", "description": description},
+            "tool_response": {
+                "stdout": stdout,
+                "stderr": "",
+                "interrupted": false,
+                "isImage": false,
+                "noOutputExpected": false,
+            },
+            "transcript_path": transcript.map(|path| path.to_string_lossy().into_owned()),
+        })
+        .to_string()
+    }
+
+    fn reduced_stdout(json: &str) -> String {
+        let value = hook_output(json);
+        value["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+            .as_str()
+            .expect("stdout stays a string")
+            .to_string()
     }
 
     #[test]
@@ -383,6 +461,50 @@ mod tests {
     }
 
     #[test]
+    fn read_start_line_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+
+        let build = |start_line: Option<u64>| {
+            let mut file = serde_json::json!({
+                "filePath": "/src/big.log",
+                "content": log_text(),
+                "numLines": 200,
+                "totalLines": 200,
+            });
+            if let Some(line) = start_line {
+                file["startLine"] = Value::from(line);
+            }
+            serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": {"file_path": "/src/big.log"},
+                "tool_response": {"type": "text", "file": file},
+            })
+            .to_string()
+        };
+
+        let first_number = |input: &str| -> String {
+            let json = handle(input, &cfg, &LexicalScorer).unwrap().expect("should reduce");
+            let value = hook_output(&json);
+            let content = value["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            // An empty query ties every chunk, so the first chunk comes first and starts at 1.
+            content.lines().nth(1).unwrap_or_default().split('\t').next().unwrap_or_default().to_string()
+        };
+
+        assert_eq!(first_number(&build(None)), "1", "a missing start line means the top of the file");
+        assert_eq!(first_number(&build(Some(0))), "1", "a zero start line is clamped up to 1");
+        assert_eq!(
+            first_number(&build(Some(5_000_000_000))),
+            MAX_START_LINE.to_string(),
+            "an absurd start line is clamped down"
+        );
+        assert_eq!(first_number(&build(Some(100))), "100");
+    }
+
+    #[test]
     fn non_text_reads_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path());
@@ -437,6 +559,9 @@ mod tests {
         .to_string();
 
         assert!(handle(&input, &cfg, &LexicalScorer).unwrap().is_none());
+        // A small field also needs no transcript: this path does not even exist.
+        let without_transcript = bash_payload("ok\n", "list files", Some(Path::new("/nonexistent.jsonl")));
+        assert!(handle(&without_transcript, &cfg, &LexicalScorer).unwrap().is_none());
     }
 
     #[test]
@@ -467,6 +592,38 @@ mod tests {
         .unwrap();
 
         assert_eq!(latest_user_question(Some(path.to_str().unwrap())), "");
+    }
+
+    #[test]
+    fn the_transcript_window_keeps_recent_turns_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        let ancient = r#"{"type":"user","message":{"content":"ancient question"}}"#;
+        let filler = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{}"}}]}}}}"#,
+            "a".repeat(300 * 1024)
+        );
+        let recent = r#"{"type":"user","message":{"content":"recent question"}}"#;
+
+        // The question at the top of the file is more than a window away from the end.
+        let path = dir.path().join("far.jsonl");
+        std::fs::write(&path, format!("{ancient}\n{filler}\n")).unwrap();
+        let input = bash_payload(&log_text(), "inspect the log", Some(path.as_path()));
+        let json = handle(&input, &cfg, &LexicalScorer).unwrap().expect("should reduce");
+        let stdout = reduced_stdout(&json);
+        assert!(stdout.contains("chosen for: \"inspect the log\""), "{stdout}");
+        assert!(!stdout.contains("ancient question"), "the window ends before the old turn");
+
+        // A recent turn is inside the window and wins.
+        let path = dir.path().join("near.jsonl");
+        std::fs::write(&path, format!("{ancient}\n{filler}\n{recent}\n")).unwrap();
+        let input = bash_payload(&log_text(), "inspect the log", Some(path.as_path()));
+        let json = handle(&input, &cfg, &LexicalScorer).unwrap().expect("should reduce");
+        let stdout = reduced_stdout(&json);
+        assert!(
+            stdout.contains("chosen for: \"inspect the log — recent question\""),
+            "{stdout}"
+        );
     }
 
     #[test]

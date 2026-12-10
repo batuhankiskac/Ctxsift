@@ -47,6 +47,7 @@ impl Fixture {
             rerank_url: None,
             rerank_model: None,
             rerank_max_docs: 64,
+            max_input_bytes: 8 * 1024 * 1024,
             store_dir: dir.path().join("store"),
         };
         Fixture { dir, cfg }
@@ -177,6 +178,28 @@ fn assert_header_query(text: &str, expected: &str) {
     assert!(header.contains(&fragment), "header {header:?} should contain {fragment:?}");
 }
 
+/// Parses `[ctxsift: showing ~K of ~T tokens,` out of the header line.
+fn header_token_counts(text: &str) -> (usize, usize) {
+    let header = header_of(text);
+    let rest = header
+        .strip_prefix("[ctxsift: showing ~")
+        .unwrap_or_else(|| panic!("header starts with the token counts: {header:?}"));
+    let (kept, rest) = rest
+        .split_once(" of ~")
+        .unwrap_or_else(|| panic!("header carries a total: {header:?}"));
+    let (total, rest) = rest
+        .split_once(" tokens,")
+        .unwrap_or_else(|| panic!("header closes the token counts: {header:?}"));
+    assert!(
+        rest.starts_with(" chosen for: "),
+        "header continues with the query: {header:?}"
+    );
+    (
+        kept.parse().expect("kept token count"),
+        total.parse().expect("total token count"),
+    )
+}
+
 fn parse_render(text: &str) -> (String, Vec<RenderedLine>) {
     let mut lines = text.split('\n');
     let header = lines.next().unwrap_or_default().to_string();
@@ -277,10 +300,19 @@ fn output_below_the_threshold_passes_through_unchanged() {
 // ---------------------------------------------------------------- reduce: output source
 
 #[test]
-fn output_source_stores_the_full_text_and_names_it_in_the_header() {
+fn output_source_stores_cleaned_text_and_the_raw_text_separately() {
     let fixture = Fixture::new();
     let lines = numbered_lines(10);
-    let raw = lines.join("\n");
+    // ANSI colour codes are stripped by `clean`, so the raw input differs from
+    // the text that is stored as `{name}.txt`.
+    let dirty: Vec<String> = lines
+        .iter()
+        .map(|line| format!("\u{1b}[32m{line}\u{1b}[0m"))
+        .collect();
+    let raw = dirty.join("\n");
+    let cleaned = lines.join("\n");
+    assert_ne!(raw, cleaned);
+    assert!(raw.len() < fixture.cfg.max_input_bytes);
 
     let scorer = KeywordScorer::new("needle");
     let reduced = reduce(&raw, "needle", &Source::Output, &fixture.cfg, &scorer).expect("reduce");
@@ -292,12 +324,27 @@ fn output_source_stores_the_full_text_and_names_it_in_the_header() {
     let stored = reduced.stored.clone().expect("command output is stored");
     let stored_name = stored.to_string_lossy().to_string();
     assert!(stored_name.ends_with(".txt"), "stored path {stored_name:?} is a .txt file");
+    assert!(!stored_name.ends_with(".raw.txt"), "stored is the cleaned copy");
     assert!(stored.exists(), "stored path {stored_name:?} exists");
-    assert_eq!(fs::read_to_string(&stored).expect("stored text readable"), raw);
+    assert_eq!(
+        fs::read_to_string(&stored).expect("stored .txt readable"),
+        cleaned,
+        "the .txt holds the cleaned text, not the raw input"
+    );
+    let raw_path = stored.with_extension("raw.txt");
+    assert_eq!(
+        fs::read_to_string(&raw_path).expect("stored .raw.txt readable"),
+        raw,
+        "the .raw.txt holds the raw input"
+    );
     assert!(fixture.stored_names().contains(&stored.file_name().unwrap().to_string_lossy().into_owned()));
 
     let header = header_of(&reduced.text);
     assert!(header.contains(&stored_name), "header {header:?} names the stored file");
+    assert!(
+        header.contains(&format!("of ~{} tokens,", est_tokens(&cleaned))),
+        "header {header:?} counts the cleaned text"
+    );
     assert!(header.contains("chosen for: \"needle\""), "header {header:?} names the query");
     assert!(header.contains("Full text: "));
     assert!(header.ends_with("Read it with offset/limit or grep for anything not shown.]"));
@@ -485,6 +532,120 @@ fn prefilter_sends_at_most_rerank_max_docs_to_a_non_lexical_scorer() {
     assert_eq!(scorer.total_docs(), 10, "ten one-line chunks are all scored, saw {:?}", scorer.docs_per_call());
 }
 
+#[test]
+fn input_above_max_input_bytes_passes_through() {
+    let mut fixture = Fixture::new();
+    fixture.cfg.max_input_bytes = 4 * 1024;
+    let lines = numbered_lines(60);
+    let raw = lines.join("\n");
+    assert!(raw.len() > fixture.cfg.max_input_bytes, "the input exceeds the byte cap");
+    assert!(est_tokens(&raw) > fixture.cfg.threshold_tokens);
+
+    let scorer = KeywordScorer::new("needle");
+    let reduced = reduce(&raw, "needle", &Source::Output, &fixture.cfg, &scorer).expect("reduce");
+
+    assert!(!reduced.reduced);
+    assert_eq!(reduced.text, raw);
+    assert_eq!(reduced.total_tokens, est_tokens(&raw));
+    assert_eq!(reduced.kept_tokens, reduced.total_tokens);
+    assert!(reduced.stored.is_none(), "an input above the byte cap is not stored");
+    assert!(fixture.stored_names().is_empty());
+}
+
+#[test]
+fn all_blank_input_is_returned_unreduced() {
+    let fixture = Fixture::new();
+    let raw = vec![""; 20_000].join("\n");
+    assert!(est_tokens(&raw) > fixture.cfg.threshold_tokens);
+    assert!(raw.len() < fixture.cfg.max_input_bytes);
+
+    let scorer = KeywordScorer::new("needle");
+    let reduced = reduce(&raw, "needle", &Source::Output, &fixture.cfg, &scorer).expect("reduce");
+
+    assert!(!reduced.reduced, "a text without chunks is never returned as reduced");
+    assert_eq!(reduced.text, raw);
+    assert_eq!(reduced.total_tokens, est_tokens(&raw));
+    assert!(
+        reduced.stored.is_some(),
+        "the input is stored before the empty render is rejected"
+    );
+}
+
+#[test]
+fn a_budget_too_small_to_select_anything_returns_the_raw_output() {
+    let mut fixture = Fixture::new();
+    fixture.cfg.budget_tokens = 1;
+    let lines = numbered_lines(10);
+    let raw = lines.join("\n");
+    assert_eq!(est_tokens(&lines[0]), 19);
+    assert!(
+        fixture.cfg.budget_tokens < est_tokens(&lines[0]),
+        "no chunk can fit the budget"
+    );
+
+    let scorer = KeywordScorer::new("needle");
+    let reduced = reduce(&raw, "needle", &Source::Output, &fixture.cfg, &scorer).expect("reduce");
+
+    assert!(!reduced.reduced, "an empty selection is never returned as reduced");
+    assert_eq!(reduced.text, raw);
+    assert_eq!(reduced.total_tokens, est_tokens(&raw));
+    assert!(
+        reduced.stored.is_some(),
+        "the input is stored before the empty selection is rejected"
+    );
+}
+
+#[test]
+fn file_source_does_not_force_the_first_chunk() {
+    let mut fixture = Fixture::new();
+    // Only one 19-token chunk fits, so the first chunk can only survive on merit.
+    fixture.cfg.budget_tokens = 20;
+    let mut lines = numbered_lines(10);
+    lines[5] = padded("needle appears only here ");
+    let raw = lines.join("\n");
+
+    assert_eq!(est_tokens(&lines[0]), 19);
+    assert!(
+        est_tokens(&format!("{}\n{}", lines[0], lines[1])) > fixture.cfg.chunk_tokens,
+        "every line is its own chunk"
+    );
+
+    let path = PathBuf::from("/srv/app/src/module.rs");
+    let source = Source::File { path, start_line: 1 };
+    let scorer = KeywordScorer::new("needle");
+    let reduced = reduce(&raw, "needle", &source, &fixture.cfg, &scorer).expect("reduce");
+
+    assert!(reduced.reduced);
+    assert!(reduced.stored.is_none());
+    let selected = check_render(&reduced.text, &lines, 1);
+    assert_eq!(selected, vec![6], "a file read selects only the relevant chunk");
+    assert!(
+        !reduced.text.contains(&lines[0]),
+        "the first chunk of a file is not forced"
+    );
+}
+
+#[test]
+fn the_header_token_count_matches_the_rendered_body() {
+    let fixture = Fixture::new();
+    let lines = numbered_lines(12);
+    let raw = lines.join("\n");
+
+    let scorer = KeywordScorer::new("needle");
+    let reduced = reduce(&raw, "needle", &Source::Output, &fixture.cfg, &scorer).expect("reduce");
+    assert!(reduced.reduced);
+
+    let (kept, total) = header_token_counts(&reduced.text);
+    let body = reduced
+        .text
+        .split_once('\n')
+        .expect("a reduced text has a header and a body")
+        .1;
+    assert_eq!(kept, est_tokens(body), "showing ~K is est_tokens of everything after the header");
+    assert_eq!(total, est_tokens(&raw), "of ~T is est_tokens of the cleaned text");
+    assert!(kept < total, "a reduced render is smaller than the full text");
+}
+
 // ---------------------------------------------------------------- hook helpers
 
 fn transcript_with(question: &str) -> Vec<Value> {
@@ -650,6 +811,55 @@ fn read_content_is_reduced_from_the_requested_start_line() {
     assert!(!reduced.contains("\n1\t"));
 }
 
+#[test]
+fn read_with_start_line_zero_numbers_lines_from_one() {
+    let _env = env_lock();
+    let fixture = Fixture::new();
+    let content = numbered_lines(10).join("\n");
+    let file_path = "/Users/dev/project/src/lib.rs";
+    let original = json!({
+        "type": "text",
+        "file": {
+            "filePath": file_path,
+            "content": content.clone(),
+            "numLines": 10,
+            "startLine": 0,
+            "totalLines": 250,
+        },
+    });
+    let transcript =
+        write_transcript(&fixture.dir().join("transcript.jsonl"), &transcript_with("what is in lib"));
+    let input = hook_input(
+        "Read",
+        json!({"file_path": file_path, "offset": 0, "limit": 10}),
+        original.clone(),
+        &transcript,
+    );
+
+    let scorer = KeywordScorer::new("needle");
+    let out = hook::handle(&input, &fixture.cfg, &scorer)
+        .expect("handle does not error")
+        .expect("a large file read is reduced");
+    let value: Value = serde_json::from_str(&out).expect("hook output is JSON");
+    let updated = &value["hookSpecificOutput"]["updatedToolOutput"];
+
+    assert_eq!(
+        read_file_field(updated, "startLine"),
+        original["file"]["startLine"],
+        "startLine is reported back unchanged"
+    );
+
+    let reduced = updated["file"]["content"].as_str().expect("content stays a string");
+    assert!(
+        header_of(reduced).contains("Full text: /Users/dev/project/src/lib.rs"),
+        "header names the file path: {:?}",
+        header_of(reduced)
+    );
+    assert!(!reduced.contains("\n0\t"), "line 0 is never rendered");
+    let selected = check_render(reduced, &numbered_lines(10), 1);
+    assert_eq!(selected.first(), Some(&1), "a startLine of 0 renders from line 1");
+}
+
 // ---------------------------------------------------------------- hook: WebFetch
 
 #[test]
@@ -751,6 +961,84 @@ fn a_missing_transcript_leaves_only_the_tool_input_in_the_query() {
     assert_header_query(reduced, "run the tests");
 }
 
+#[test]
+fn a_huge_transcript_line_does_not_hide_the_question() {
+    let _env = env_lock();
+    let fixture = Fixture::new();
+    // A single line far above the 1 MiB per-line limit in a transcript far above
+    // the 256 KiB tail window; the question sits on the last line.
+    let huge = "x".repeat(1_500_000);
+    let transcript = write_transcript(
+        &fixture.dir().join("transcript.jsonl"),
+        &[
+            json!({"type": "user", "message": {"role": "user", "content": "an old question"}}),
+            json!({"type": "user", "message": {"role": "user", "content": huge}}),
+            json!({"type": "user", "message": {"role": "user", "content": "the normal question"}}),
+        ],
+    );
+    let size = fs::metadata(&transcript).expect("transcript metadata").len();
+    assert!(size > 1024 * 1024, "the transcript is larger than 1 MiB, got {size}");
+
+    let input = hook_input(
+        "Bash",
+        json!({"command": "cargo build", "description": "check the build"}),
+        bash_response(&numbered_lines(10).join("\n"), ""),
+        &transcript,
+    );
+
+    let scorer = KeywordScorer::new("needle");
+    let out = hook::handle(&input, &fixture.cfg, &scorer)
+        .expect("handle does not error")
+        .expect("reduced");
+    let value: Value = serde_json::from_str(&out).expect("hook output is JSON");
+    let reduced = value["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .expect("stdout stays a string");
+
+    assert_header_query(reduced, "check the build — the normal question");
+}
+
+#[test]
+fn a_transcript_larger_than_256_kib_still_yields_the_latest_question() {
+    let _env = env_lock();
+    let fixture = Fixture::new();
+    let mut lines = vec![json!({
+        "type": "user",
+        "message": {"role": "user", "content": "an old question from the start of the file"},
+    })];
+    for index in 0..400 {
+        lines.push(json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": format!("filler {index} {}", "y".repeat(700))}]},
+        }));
+    }
+    lines.push(json!({
+        "type": "user",
+        "message": {"role": "user", "content": "the normal question"},
+    }));
+    let transcript = write_transcript(&fixture.dir().join("transcript.jsonl"), &lines);
+    let size = fs::metadata(&transcript).expect("transcript metadata").len();
+    assert!(size > 256 * 1024, "the transcript is larger than 256 KiB, got {size}");
+
+    let input = hook_input(
+        "Bash",
+        json!({"command": "cargo build", "description": "check the build"}),
+        bash_response(&numbered_lines(10).join("\n"), ""),
+        &transcript,
+    );
+
+    let scorer = KeywordScorer::new("needle");
+    let out = hook::handle(&input, &fixture.cfg, &scorer)
+        .expect("handle does not error")
+        .expect("reduced");
+    let value: Value = serde_json::from_str(&out).expect("hook output is JSON");
+    let reduced = value["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .expect("stdout stays a string");
+
+    assert_header_query(reduced, "check the build — the normal question");
+}
+
 // ---------------------------------------------------------------- hook: leave alone
 
 #[test]
@@ -776,6 +1064,27 @@ fn small_outputs_and_unhandled_tools_return_none() {
         &transcript,
     );
     assert!(hook::handle(&unknown, &fixture.cfg, &scorer).expect("no error").is_none());
+}
+
+#[test]
+fn a_small_output_needs_no_transcript() {
+    let _env = env_lock();
+    let fixture = Fixture::new();
+    let missing = fixture.dir().join("does-not-exist.jsonl");
+    assert!(!missing.exists());
+
+    let input = hook_input(
+        "Bash",
+        json!({"command": "ls", "description": "list files"}),
+        bash_response("src\ntests", ""),
+        &missing,
+    );
+
+    let scorer = KeywordScorer::new("needle");
+    assert!(
+        hook::handle(&input, &fixture.cfg, &scorer).expect("no error").is_none(),
+        "a small output is skipped without looking for the transcript"
+    );
 }
 
 #[test]

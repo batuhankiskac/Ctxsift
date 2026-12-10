@@ -825,7 +825,7 @@ fn prune_missing_directory_is_ok() {
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = dir.path().join("does-not-exist");
 
-    prune(&missing, 10).expect("pruning a missing dir is Ok");
+    prune(&missing, 10, None).expect("pruning a missing dir is Ok");
 }
 
 #[test]
@@ -843,7 +843,7 @@ fn prune_keeps_max_files_and_ignores_raw_siblings_in_the_count() {
     assert_eq!(txt_names(dir.path()).len(), 3);
     assert_eq!(all_names(dir.path()).len(), 6);
 
-    prune(dir.path(), 3).expect("prune ok");
+    prune(dir.path(), 3, None).expect("prune ok");
 
     assert_eq!(
         all_names(dir.path()).len(),
@@ -873,7 +873,7 @@ fn prune_keeps_newest_and_deletes_raw_siblings() {
     assert_eq!(txt_names(dir.path()).len(), 4);
     assert_eq!(all_names(dir.path()).len(), 7);
 
-    prune(dir.path(), 2).expect("prune ok");
+    prune(dir.path(), 2, None).expect("prune ok");
 
     assert!(!oldest.exists(), "the oldest .txt is pruned");
     assert!(
@@ -894,4 +894,107 @@ fn prune_keeps_newest_and_deletes_raw_siblings() {
     assert!(remaining.contains(&file_name(&newest)));
     assert!(remaining.contains(&file_name(&newer)));
     assert_eq!(all_names(dir.path()).len(), 3);
+}
+
+#[test]
+fn prune_never_deletes_the_kept_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let kept = save(dir.path(), "kept cleaned", "kept raw").expect("save kept");
+    let next = save(dir.path(), "next cleaned", "next raw").expect("save next");
+    let later = save(dir.path(), "later cleaned", "later raw").expect("save later");
+    let newest = save(dir.path(), "newest cleaned", "newest raw").expect("save newest");
+
+    set_mtime(&kept, 4_000);
+    set_mtime(&raw_sibling(&kept), 4_000);
+    set_mtime(&next, 3_000);
+    set_mtime(&raw_sibling(&next), 3_000);
+    set_mtime(&later, 2_000);
+    set_mtime(&raw_sibling(&later), 2_000);
+    set_mtime(&newest, 1_000);
+    set_mtime(&raw_sibling(&newest), 1_000);
+
+    prune(dir.path(), 2, Some(kept.as_path())).expect("prune ok");
+
+    assert!(
+        kept.exists(),
+        "the kept file survives even though it is the oldest"
+    );
+    assert!(
+        raw_sibling(&kept).exists(),
+        "the kept file keeps its .raw.txt sibling"
+    );
+    assert!(newest.exists(), "the newest file stays");
+    assert!(!next.exists(), "the next oldest is pruned");
+    assert!(
+        !raw_sibling(&next).exists(),
+        "the pruned file takes its .raw.txt with it"
+    );
+    assert!(!later.exists(), "pruning continues until max_files remain");
+    assert_eq!(txt_names(dir.path()).len(), 2);
+}
+
+#[test]
+fn prune_breaks_mtime_ties_by_file_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha = dir.path().join("alpha.txt");
+    let bravo = dir.path().join("bravo.txt");
+    let charlie = dir.path().join("charlie.txt");
+    // Every file gets the exact same modification time, so only the name decides.
+    let when = SystemTime::now() - Duration::from_secs(1_000);
+
+    for path in [alpha.as_path(), bravo.as_path(), charlie.as_path()] {
+        fs::write(path, "cleaned").expect("write .txt");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open file to set its mtime");
+        file.set_modified(when)
+            .expect("set the same modification time");
+    }
+
+    prune(dir.path(), 2, None).expect("prune ok");
+
+    assert!(
+        !alpha.exists(),
+        "with equal mtimes the smallest name is treated as the oldest"
+    );
+    assert!(bravo.exists(), "the remaining files survive");
+    assert!(charlie.exists(), "the remaining files survive");
+    assert_eq!(txt_names(dir.path()).len(), 2);
+}
+
+#[test]
+fn prune_right_after_saving_keeps_max_files_entries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let max_files = 3usize;
+
+    let mut saved = Vec::new();
+    for index in 0..=max_files {
+        saved.push(
+            save(
+                dir.path(),
+                &format!("cleaned {index}"),
+                &format!("raw {index}"),
+            )
+            .expect("save"),
+        );
+    }
+    assert_eq!(txt_names(dir.path()).len(), max_files + 1);
+    assert_eq!(all_names(dir.path()).len(), 2 * (max_files + 1));
+
+    let newest = saved.last().expect("last saved path").clone();
+    prune(dir.path(), max_files, Some(newest.as_path())).expect("prune ok");
+
+    assert_eq!(
+        txt_names(dir.path()).len(),
+        max_files,
+        "exactly max_files .txt files remain"
+    );
+    assert!(newest.exists(), "the file saved last is kept");
+    assert_eq!(
+        all_names(dir.path()).len(),
+        2 * max_files,
+        "the pruned file took its .raw.txt with it"
+    );
 }
