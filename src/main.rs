@@ -1,3 +1,3 @@
 fn main() {
-    println!("Hello, world!");
+    todo!("CLI, see docs/SPEC.md section main")
 }
